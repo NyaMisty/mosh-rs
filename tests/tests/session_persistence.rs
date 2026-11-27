@@ -184,11 +184,19 @@ impl Tmux {
     }
 
     fn capture(&self) -> String {
-        self.tmux(&["capture-pane", "-p"])
+        self.tmux(&["capture-pane", "-p", "-J"])
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn capture_history(&self) -> String {
-        self.tmux(&["capture-pane", "-p", "-S", "-500"])
+        self.tmux(&["capture-pane", "-p", "-J", "-S", "-500"])
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn type_line(&self, text: &str) {
