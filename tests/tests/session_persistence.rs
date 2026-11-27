@@ -273,12 +273,13 @@ impl Drop for Tmux {
     }
 }
 
-/// Finds the `mosh-client` process running as a child of `parent_pid`.
+/// Finds the `mosh-client` or self-contained `mosh-rs` process running as a
+/// child of `parent_pid`.
 fn find_client_pid(parent_pid: u32) -> u32 {
     let deadline = Instant::now() + OUTPUT;
     loop {
         let out = Command::new("pgrep")
-            .args(["-P", &parent_pid.to_string(), "-f", "mosh-client"])
+            .args(["-P", &parent_pid.to_string(), "-f", "mosh-(client|rs)"])
             .output()
             .expect("run pgrep");
         if let Some(pid) = String::from_utf8_lossy(&out.stdout)
