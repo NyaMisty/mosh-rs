@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Self-contained single-binary `mosh-rs` (`mosh-rs.exe` on Windows): embeds `mosh-client` in-process so it can be placed anywhere on `PATH` without a companion `mosh-client` binary and without conflicting with system `/usr/bin/mosh` or `/usr/bin/mosh-client` (still honors explicit `--client=<path>` if specified). Shipped both inside the release archives and as standalone single-file release downloads.
+- Self-contained single-binary `mosh-rs` (`mosh-rs.exe` on Windows): embeds `mosh-client` in-process so it can be placed anywhere on `PATH` without a companion `mosh-client` binary and without conflicting with system `/usr/bin/mosh` or `/usr/bin/mosh-client` (still honors explicit `--client=<path>` if specified). Shipped inside the release archives alongside `mosh`, `mosh-client`, and `mosh-server`.
 
 ## [0.1.5] - 2026-11-28
 
