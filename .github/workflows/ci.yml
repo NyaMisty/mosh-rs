@@ -7,6 +7,7 @@ name: CI
 on:
   push:
     branches-ignore: [ci-status]
+  workflow_dispatch:
 
 # main: every commit gets its own run (group keyed by sha), because GitHub keeps only one queued
 # run per group and would otherwise cancel queued main runs whenever the next push arrives.
