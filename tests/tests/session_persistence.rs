@@ -65,6 +65,8 @@ fn bin_dir() -> PathBuf {
                 "mosh-client",
                 "--bin",
                 "mosh-server",
+                "--bin",
+                "mosh-rs",
             ])
             .current_dir(&root)
             .status()
@@ -83,6 +85,10 @@ fn bin_dir() -> PathBuf {
 
 fn mosh_bin() -> PathBuf {
     bin_dir().join("mosh")
+}
+
+fn mosh_rs_bin() -> PathBuf {
+    bin_dir().join("mosh-rs")
 }
 
 fn mosh_client_bin() -> PathBuf {
@@ -889,6 +895,73 @@ fn sigkill_mid_scrollback_resumes_cleanly() {
     tmux2.type_line("exit");
     let done = tmux2.wait_exit_tag("SB_K9_EXIT", EXIT);
     assert!(done.contains("SB_K9_EXIT=0"), "exit failed:\n{done}");
+    sdir.wait_session_count(0, OUTPUT);
+    kill_server(port);
+}
+
+#[test]
+fn standalone_mosh_rs_works_without_mosh_client_and_survives_sigkill() {
+    let server = mosh_server_bin().display().to_string();
+    let port = 61690;
+    kill_server(port);
+    let sdir = SessionDir::new("standalone-mosh-rs");
+
+    // Copy ONLY `mosh-rs` into an isolated directory, and put a poisoned
+    // `mosh-client` earlier on PATH so any attempt to exec an external
+    // `mosh-client` fails immediately.
+    let solo_dir = sdir.path.join("solo-bin");
+    let poison_dir = sdir.path.join("poison-bin");
+    std::fs::create_dir_all(&solo_dir).expect("create solo_dir");
+    std::fs::create_dir_all(&poison_dir).expect("create poison_dir");
+
+    let solo_bin = solo_dir.join("mosh-rs");
+    std::fs::copy(mosh_rs_bin(), &solo_bin).expect("copy mosh-rs");
+    std::fs::set_permissions(&solo_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod mosh-rs");
+
+    let poison_client = poison_dir.join("mosh-client");
+    std::fs::write(
+        &poison_client,
+        "#!/bin/sh\necho POISON_MOSH_CLIENT_CALLED >&2\nexit 99\n",
+    )
+    .expect("write poison mosh-client");
+    std::fs::set_permissions(&poison_client, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod poison mosh-client");
+
+    let cmd = format!(
+        "PATH={}:$PATH {} --local --server={server} -p {port} 127.0.0.1 -- env PS1='R$ ' bash --norc; echo SOLO_EXIT=$?",
+        poison_dir.display(),
+        solo_bin.display(),
+    );
+
+    {
+        let tmux1 = Tmux::start("solo-1", &sdir.path);
+        let shell_pid = tmux1.pane_pid();
+        tmux1.type_line(&cmd);
+        tmux1.wait_line("R$", CONNECT);
+        tmux1.type_line("SOLO_TAG=self_contained_ok; echo SOLO_UP");
+        tmux1.wait_line("SOLO_UP", OUTPUT);
+
+        let client_pid = find_client_pid(shell_pid);
+        send_signal(client_pid, "-KILL");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    sdir.wait_session_count(1, OUTPUT);
+
+    let tmux2 = Tmux::start("solo-2", &sdir.path);
+    tmux2.type_line(&cmd);
+    tmux2.wait_line("SOLO_UP", CONNECT);
+    tmux2.type_line("echo SOLO_CHECK=$SOLO_TAG");
+    tmux2.wait_line("SOLO_CHECK=self_contained_ok", OUTPUT);
+
+    tmux2.type_line("exit");
+    let done = tmux2.wait_exit_tag("SOLO_EXIT", EXIT);
+    assert!(done.contains("SOLO_EXIT=0"), "solo exit failed:\n{done}");
+    assert!(
+        !done.contains("POISON_MOSH_CLIENT_CALLED"),
+        "mosh-rs must not invoke external mosh-client:\n{done}"
+    );
     sdir.wait_session_count(0, OUTPUT);
     kill_server(port);
 }

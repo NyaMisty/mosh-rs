@@ -74,6 +74,16 @@ fn print_usage(file: &mut dyn Write, argv0: &str) {
     );
 }
 
+/// Returns the number of colors supported by the current `TERM`, matching
+/// `mosh-client -c`.
+pub fn color_count() -> Result<i32, String> {
+    /* check colors */
+    // getenv( "TERM" ): a value that is not UTF-8 cannot name a table entry.
+    let term = std::env::var_os("TERM");
+    let term = term.as_ref().map(|t| t.to_str().unwrap_or("\u{fffd}"));
+    mosh_terminal::terminfo::colors(term)
+}
+
 /// `mosh-client -c`: the number of colors of the terminal named by TERM.
 ///
 /// Upstream calls `setupterm( (char*)0, 1, (int*)0 )` and prints
@@ -83,11 +93,7 @@ fn print_usage(file: &mut dyn Write, argv0: &str) {
 /// reproduces those messages; an unknown TERM gets xterm's count where
 /// upstream reports "unknown terminal type".
 fn print_colorcount() -> ! {
-    /* check colors */
-    // getenv( "TERM" ): a value that is not UTF-8 cannot name a table entry.
-    let term = std::env::var_os("TERM");
-    let term = term.as_ref().map(|t| t.to_str().unwrap_or("\u{fffd}"));
-    match mosh_terminal::terminfo::colors(term) {
+    match color_count() {
         Ok(color_val) => {
             outln!("{color_val}");
             std::process::exit(0);
@@ -180,20 +186,25 @@ fn install_panic_hook() {
 
 /// `main()` of mosh-client. Returns the exit status.
 pub fn main() -> i32 {
-    /* For security, make sure we don't dump core */
-    disable_dumping_core();
-
     let argv: Vec<String> = std::env::args_os()
         .map(|a: OsString| a.to_string_lossy().into_owned())
         .collect();
     /* Detect edge case */
     assert!(!argv.is_empty());
-    let argv0 = argv[0].clone();
+    main_with_args(&argv[0], &argv[1..])
+}
+
+/// Runs the mosh client with an explicit `argv0` and argument slice (without
+/// `argv0`), used both by `mosh-client` and by the self-contained `mosh-rs`
+/// binary. Returns the exit status.
+pub fn main_with_args(argv0: &str, args: &[String]) -> i32 {
+    /* For security, make sure we don't dump core */
+    disable_dumping_core();
 
     /* Get arguments */
-    for arg in &argv[1..] {
+    for arg in args {
         if arg == "--help" {
-            print_usage(&mut std::io::stdout(), &argv0);
+            print_usage(&mut std::io::stdout(), argv0);
             std::process::exit(0);
         }
         if arg == "--version" {
@@ -202,7 +213,7 @@ pub fn main() -> i32 {
         }
     }
 
-    let (verbose, resume_file, operands) = parse_options(&argv0, &argv[1..]);
+    let (verbose, resume_file, operands) = parse_options(argv0, args);
 
     /* Read prediction preference */
     let predict_mode = std::env::var("MOSH_PREDICTION_DISPLAY").ok();
@@ -259,7 +270,7 @@ pub fn main() -> i32 {
         )
     } else {
         if operands.len() != 2 {
-            print_usage(&mut std::io::stderr(), &argv0);
+            print_usage(&mut std::io::stderr(), argv0);
             std::process::exit(1);
         }
 
@@ -269,7 +280,7 @@ pub fn main() -> i32 {
         /* Sanity-check arguments */
         if !desired_port.bytes().all(|b| b.is_ascii_digit()) {
             errp!("{argv0}: Bad UDP port ({desired_port})\n\n");
-            print_usage(&mut std::io::stderr(), &argv0);
+            print_usage(&mut std::io::stderr(), argv0);
             std::process::exit(1);
         }
 

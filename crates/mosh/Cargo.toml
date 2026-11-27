@@ -36,3 +36,7 @@ path = "src/bin/mosh-server.rs"
 [[bin]]
 name = "mosh-client"
 path = "src/bin/mosh-client.rs"
+
+[[bin]]
+name = "mosh-rs"
+path = "src/bin/mosh-rs.rs"

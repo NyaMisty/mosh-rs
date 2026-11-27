@@ -663,38 +663,71 @@ fn resume_timeout_ms() -> u64 {
 
 fn exec_resumed_client(
     argv0: &str,
-    client: &str,
+    client: Option<&str>,
     cmdline: &[String],
     path: &Path,
     explicit_predict: Option<&str>,
     overwrite: bool,
     term_init: bool,
 ) -> ! {
-    let mut client_cmd = Command::new(client);
-    client_cmd
-        .arg(format!("-# {} |", cmdline.join(" ")))
-        .arg("--resume")
-        .arg(path);
-    if let Some(p) = explicit_predict {
-        client_cmd.env("MOSH_PREDICTION_DISPLAY", p);
+    match client {
+        Some(client) => {
+            let mut client_cmd = Command::new(client);
+            client_cmd
+                .arg(format!("-# {} |", cmdline.join(" ")))
+                .arg("--resume")
+                .arg(path);
+            if let Some(p) = explicit_predict {
+                client_cmd.env("MOSH_PREDICTION_DISPLAY", p);
+            }
+            if overwrite {
+                client_cmd.env("MOSH_PREDICTION_OVERWRITE", "yes");
+            }
+            if !term_init {
+                client_cmd.env("MOSH_NO_TERM_INIT", "1");
+            }
+            let err = process::exec(&mut client_cmd);
+            die(&format!("{argv0}: Cannot exec {client}: {err}\n"), DIE);
+        }
+        None => {
+            if let Some(p) = explicit_predict {
+                std::env::set_var("MOSH_PREDICTION_DISPLAY", p);
+            }
+            if overwrite {
+                std::env::set_var("MOSH_PREDICTION_OVERWRITE", "yes");
+            }
+            if !term_init {
+                std::env::set_var("MOSH_NO_TERM_INIT", "1");
+            }
+            let args = [
+                format!("-# {} |", cmdline.join(" ")),
+                "--resume".to_string(),
+                path.to_string_lossy().into_owned(),
+            ];
+            exit(crate::client::main_with_args(argv0, &args));
+        }
     }
-    if overwrite {
-        client_cmd.env("MOSH_PREDICTION_OVERWRITE", "yes");
-    }
-    if !term_init {
-        client_cmd.env("MOSH_NO_TERM_INIT", "1");
-    }
-    let err = process::exec(&mut client_cmd);
-    die(&format!("{argv0}: Cannot exec {client}: {err}\n"), DIE);
 }
 
 /// Run the launcher with the process arguments; never returns.
 pub fn main() -> ! {
+    run(false)
+}
+
+/// Run the launcher in self-contained mode: unless `--client=...` is
+/// explicitly passed, the embedded `mosh::client` runs in-process without
+/// searching for an external `mosh-client` binary. Never returns.
+pub fn main_self_contained() -> ! {
+    run(true)
+}
+
+fn run(self_contained: bool) -> ! {
     let mut args = std::env::args_os();
     let argv0 = args.next().map(os).unwrap_or_else(|| "mosh".to_string());
     let cmdline: Vec<String> = args.map(os).collect();
 
     let mut client = process::default_client_program();
+    let mut client_explicit = false;
     let mut server = "mosh-server".to_string();
     let mut predict: Option<String> = None;
     let mut overwrite = false;
@@ -719,7 +752,10 @@ pub fn main() -> ! {
     };
     for opt in opts {
         match opt.name {
-            "client" => client = opt.value,
+            "client" => {
+                client = opt.value;
+                client_explicit = true;
+            }
             "server" => server = opt.value,
             "predict" => predict = Some(opt.value),
             "predict-overwrite" => overwrite = !opt.negated,
@@ -799,6 +835,9 @@ pub fn main() -> ! {
         fake_proxy(&argv0, &family, host, port);
     }
 
+    let external_client: Option<&str> =
+        (!self_contained || client_explicit).then_some(client.as_str());
+
     if let Some(resume_val) = resume_opt {
         let (query, cmd_filter): (Option<&str>, &[String]) = if !resume_val.is_empty() {
             (Some(resume_val.as_str()), positional.as_slice())
@@ -818,7 +857,7 @@ pub fn main() -> ! {
                 );
                 exec_resumed_client(
                     &argv0,
-                    &client,
+                    external_client,
                     &cmdline,
                     &path,
                     predict_overridden.then_some(predict.as_str()),
@@ -854,7 +893,7 @@ pub fn main() -> ! {
                 ProbeResult::Alive(refreshed) => match session::save_session(&refreshed) {
                     Ok(path) => exec_resumed_client(
                         &argv0,
-                        &client,
+                        external_client,
                         &cmdline,
                         &path,
                         predict_overridden.then_some(predict.as_str()),
@@ -920,32 +959,46 @@ pub fn main() -> ! {
     }
 
     /* Count colors */
-    let colors = match Command::new(&client)
-        .arg("-c")
-        .stderr(Stdio::inherit())
-        .output()
-    {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        /* close COLORCOUNT or die: `die` exits with the child's status */
-        Ok(out) => die(
-            "Died\n",
-            out.status.code().filter(|&c| c != 0).unwrap_or(DIE),
-        ),
-        Err(e) => {
-            errln!("Can't exec \"{client}\": {}", perl_errstr(&e));
-            die(
-                &format!("Can't count colors: {}\n", perl_errstr(&e)),
-                e.raw_os_error().filter(|&c| c != 0).unwrap_or(DIE),
-            );
+    let colors = match external_client {
+        Some(client) => {
+            let raw = match Command::new(client)
+                .arg("-c")
+                .stderr(Stdio::inherit())
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                }
+                /* close COLORCOUNT or die: `die` exits with the child's status */
+                Ok(out) => die(
+                    "Died\n",
+                    out.status.code().filter(|&c| c != 0).unwrap_or(DIE),
+                ),
+                Err(e) => {
+                    errln!("Can't exec \"{client}\": {}", perl_errstr(&e));
+                    die(
+                        &format!("Can't count colors: {}\n", perl_errstr(&e)),
+                        e.raw_os_error().filter(|&c| c != 0).unwrap_or(DIE),
+                    );
+                }
+            };
+            /* chomp removes one newline; `$` in the check also matches before a final newline */
+            let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+            let digits = raw.strip_suffix('\n').unwrap_or(raw);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                raw.to_string()
+            } else {
+                "0".to_string()
+            }
         }
-    };
-    /* chomp removes one newline; `$` in the check also matches before a final newline */
-    let colors = colors.strip_suffix('\n').unwrap_or(&colors);
-    let digits = colors.strip_suffix('\n').unwrap_or(colors);
-    let colors = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-        colors.to_string()
-    } else {
-        "0".to_string()
+        None => match crate::client::color_count() {
+            Ok(n) if n >= 0 => n.to_string(),
+            Ok(_) => "0".to_string(),
+            Err(msg) => {
+                errln!("{msg}");
+                die("Died\n", 1);
+            }
+        },
     };
 
     std::env::set_var("MOSH_CLIENT_PID", std::process::id().to_string()); /* We don't support this, but it's useful for test and debug. */
@@ -1149,30 +1202,53 @@ pub fn main() -> ! {
     };
 
     /* Now start real mosh client */
-    let mut client_cmd = Command::new(&client);
-    client_cmd
-        .arg(format!("-# {} |", cmdline.join(" ")))
-        .arg(&ip)
-        .arg(&port);
-    client_cmd
-        .env("MOSH_KEY", key)
-        .env("MOSH_PREDICTION_DISPLAY", &predict);
-    if !term_init {
-        client_cmd.env("MOSH_NO_TERM_INIT", "1");
+    match external_client {
+        Some(client) => {
+            let mut client_cmd = Command::new(client);
+            client_cmd
+                .arg(format!("-# {} |", cmdline.join(" ")))
+                .arg(&ip)
+                .arg(&port);
+            client_cmd
+                .env("MOSH_KEY", key)
+                .env("MOSH_PREDICTION_DISPLAY", &predict);
+            if !term_init {
+                client_cmd.env("MOSH_NO_TERM_INIT", "1");
+            }
+            /* mosh-rs scrollback (PLAN.md 6.4): the client asks the server for history */
+            if scrollback {
+                client_cmd.env("MOSH_SCROLLBACK", "1");
+            }
+            /* Session persistence metadata: target and command so unexpected exits can
+            be matched automatically on a later `mosh` invocation. */
+            client_cmd.env("MOSH_SESSION_TARGET", &orig_userhost);
+            if !orig_command.is_empty() {
+                client_cmd.env(
+                    "MOSH_SESSION_COMMAND",
+                    session::encode_command(&orig_command),
+                );
+            }
+            let err = process::exec(&mut client_cmd);
+            die(&format!("{argv0}: Cannot exec {client}: {err}\n"), DIE);
+        }
+        None => {
+            std::env::set_var("MOSH_KEY", key);
+            std::env::set_var("MOSH_PREDICTION_DISPLAY", &predict);
+            if !term_init {
+                std::env::set_var("MOSH_NO_TERM_INIT", "1");
+            }
+            if scrollback {
+                std::env::set_var("MOSH_SCROLLBACK", "1");
+            }
+            std::env::set_var("MOSH_SESSION_TARGET", &orig_userhost);
+            if !orig_command.is_empty() {
+                std::env::set_var(
+                    "MOSH_SESSION_COMMAND",
+                    session::encode_command(&orig_command),
+                );
+            }
+            let client_args = [format!("-# {} |", cmdline.join(" ")), ip, port];
+            exit(crate::client::main_with_args(&argv0, &client_args));
+        }
     }
-    /* mosh-rs scrollback (PLAN.md 6.4): the client asks the server for history */
-    if scrollback {
-        client_cmd.env("MOSH_SCROLLBACK", "1");
-    }
-    /* Session persistence metadata: target and command so unexpected exits can
-    be matched automatically on a later `mosh` invocation. */
-    client_cmd.env("MOSH_SESSION_TARGET", &orig_userhost);
-    if !orig_command.is_empty() {
-        client_cmd.env(
-            "MOSH_SESSION_COMMAND",
-            session::encode_command(&orig_command),
-        );
-    }
-    let err = process::exec(&mut client_cmd);
-    die(&format!("{argv0}: Cannot exec {client}: {err}\n"), DIE);
 }
