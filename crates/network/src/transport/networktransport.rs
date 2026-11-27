@@ -39,10 +39,25 @@ use std::net::SocketAddr;
 
 use super::network::{timestamp, Connection, NetworkError, SocketHandle, MOSH_PROTOCOL_VERSION};
 use super::transportfragment::{Fragment, FragmentAssembly};
-use super::transportsender::TransportSender;
+use super::transportsender::{SenderSnapshot, TransportSender};
 use super::transportstate::{State, TimestampedState};
 use super::{dos_detected, Error};
-use crate::crypto::CryptoError;
+use crate::crypto::{advance_unique, current_unique, CryptoError};
+
+/// Serialized SSP client transport state for persisting a session across restarts.
+#[derive(Clone, Debug)]
+pub struct TransportSnapshot<R> {
+    /// Next unused outgoing packet sequence number (`crypto::current_unique()`).
+    pub next_tx_seq: u64,
+    /// Next expected incoming packet sequence number from the server.
+    pub expected_receiver_seq: u64,
+    /// AES blocks encrypted under the session key so far.
+    pub blocks_encrypted: u64,
+    /// Sender state snapshot (`UserStream` states, instruction id, ack_num).
+    pub sender: SenderSnapshot,
+    /// Received server states `(num, encoded_remote_state)`.
+    pub received_states: Vec<(u64, R)>,
+}
 
 /// One end of an SSP session: sends `MyState`, receives `RemoteState` (`Network::Transport`).
 pub struct Transport<MyState: State, RemoteState: State> {
@@ -406,5 +421,110 @@ impl<MyState: State, RemoteState: State> Transport<MyState, RemoteState> {
     /// The last `sendto` error, for the frontend to show (it clears it).
     pub fn get_send_error(&mut self) -> &mut String {
         self.connection.get_send_error()
+    }
+
+    /// Whether at least one authenticated packet has been received on this transport.
+    pub fn has_heard_from_remote(&self) -> bool {
+        self.connection.has_heard_from_remote()
+    }
+
+    /// Schedules an empty ack on the next `tick()` (used while probing a
+    /// persisted session).
+    pub fn force_ack_now(&mut self) {
+        self.sender.force_ack_now();
+    }
+
+    /// Schedules a delayed ack (within `ACK_DELAY`) on the next `tick()`.
+    pub fn set_data_ack(&mut self) {
+        self.sender.set_data_ack();
+    }
+
+    /// Caps wire `ack_num` and `throwaway_num` to the latest persisted
+    /// checkpoint for SIGKILL-safe client persistence.
+    pub fn set_persisted_watermarks(&mut self, max_ack_num: u64, max_throwaway_num: u64) {
+        self.sender
+            .set_persisted_watermarks(max_ack_num, max_throwaway_num);
+    }
+
+    /// Last instruction id assigned by the sender's fragmenter.
+    pub fn next_instruction_id(&self) -> u64 {
+        self.sender.next_instruction_id()
+    }
+
+    /// Next client state number that would be allocated for a new state.
+    pub fn next_state_num(&self) -> u64 {
+        self.sender.next_state_num()
+    }
+
+    /// Captures the transport's crypto, sender, and receiver state for session
+    /// persistence.
+    pub fn snapshot<R>(
+        &mut self,
+        encode_remote: impl Fn(&RemoteState) -> R,
+    ) -> TransportSnapshot<R> {
+        let sender = self.sender.snapshot();
+        let received_states = self
+            .received_states
+            .iter()
+            .map(|s| (s.num, encode_remote(&s.state)))
+            .collect();
+        TransportSnapshot {
+            next_tx_seq: current_unique(),
+            expected_receiver_seq: self.connection.expected_receiver_seq(),
+            blocks_encrypted: self.connection.blocks_encrypted(),
+            sender,
+            received_states,
+        }
+    }
+
+    /// Resumes a client transport from a persisted `TransportSnapshot`.
+    pub fn new_client_resumed<R>(
+        snapshot: &TransportSnapshot<R>,
+        key_str: &str,
+        ip: &str,
+        port: &str,
+        decode_my: impl Fn(&[u8]) -> Result<MyState, CryptoError>,
+        decode_remote: impl Fn(&R) -> Result<RemoteState, CryptoError>,
+    ) -> Result<Transport<MyState, RemoteState>, Error> {
+        if snapshot.received_states.is_empty() {
+            return Err(CryptoError::new("Persisted transport has no received states.").into());
+        }
+        advance_unique(snapshot.next_tx_seq);
+        let connection = Connection::new_client_resumed(
+            key_str,
+            ip,
+            port,
+            snapshot.expected_receiver_seq,
+            snapshot.blocks_encrypted,
+        )?;
+        let sender = TransportSender::from_snapshot(&snapshot.sender, decode_my)?;
+        let now = timestamp();
+        let mut received_states = Vec::with_capacity(snapshot.received_states.len());
+        for (num, encoded) in &snapshot.received_states {
+            received_states.push(TimestampedState::new(now, *num, decode_remote(encoded)?));
+        }
+        let last_receiver_state = received_states
+            .last()
+            .expect("received_states checked non-empty")
+            .state
+            .clone();
+        Ok(Transport {
+            connection,
+            sender,
+            received_states,
+            receiver_quench_timer: 0,
+            last_receiver_state,
+            fragments: FragmentAssembly::new(),
+            verbose: 0,
+        })
+    }
+
+    /// Runs `f` on every stored remote state (for attaching shared client-side
+    /// receivers such as `ReceivedScrollback` after restoring a snapshot).
+    pub fn for_each_received_state_mut(&mut self, mut f: impl FnMut(&mut RemoteState)) {
+        for s in &mut self.received_states {
+            f(&mut s.state);
+        }
+        f(&mut self.last_receiver_state);
     }
 }

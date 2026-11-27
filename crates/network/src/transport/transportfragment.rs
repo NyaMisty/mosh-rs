@@ -265,8 +265,14 @@ impl Default for Fragmenter {
 impl Fragmenter {
     /// A fragmenter whose first instruction gets id 1.
     pub fn new() -> Fragmenter {
+        Fragmenter::with_next_instruction_id(0)
+    }
+
+    /// A fragmenter resuming from a persisted instruction id so the first
+    /// instruction sent after resume gets `next_instruction_id + 1`.
+    pub fn with_next_instruction_id(next_instruction_id: u64) -> Fragmenter {
         Fragmenter {
-            next_instruction_id: 0,
+            next_instruction_id,
             last_instruction: Instruction {
                 old_num: Some(u64::MAX),
                 new_num: Some(u64::MAX),
@@ -274,6 +280,11 @@ impl Fragmenter {
             },
             last_mtu: usize::MAX,
         }
+    }
+
+    /// Last instruction id assigned by this fragmenter.
+    pub fn next_instruction_id(&self) -> u64 {
+        self.next_instruction_id
     }
 
     /// Compresses and splits `inst` into fragments of at most `mtu` bytes. A resend of the same instruction keeps its id.

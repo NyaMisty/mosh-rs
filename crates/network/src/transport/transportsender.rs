@@ -57,6 +57,21 @@ pub const SHUTDOWN_RETRIES: i32 = 16; /* number of shutdown packets to send befo
 /// Ms to keep resending at frame rate after last hearing from the peer.
 pub const ACTIVE_RETRY_TIMEOUT: u64 = 10000; /* attempt to resend at frame rate */
 
+/// Serialized sender state for persisting a client session across restarts.
+#[derive(Clone, Debug)]
+pub struct SenderSnapshot {
+    /// Last instruction id used by `Fragmenter`.
+    pub next_instruction_id: u64,
+    /// Highest remote state number acknowledged to the peer.
+    pub ack_num: u64,
+    /// Rationalized sent states `(num, init_diff)` from acknowledged `sent_states[0]` onwards.
+    pub sent_states: Vec<(u64, Vec<u8>)>,
+    /// Current unsent state `init_diff`.
+    pub current_state: Vec<u8>,
+    /// Minimum next state number to allocate after resume (0 = default `last + 1`).
+    pub min_next_state_num: u64,
+}
+
 /// The sending half of SSP: state history, timers, and acks (`Network::TransportSender`).
 pub struct TransportSender<MyState: State> {
     /* state of sender */
@@ -93,6 +108,13 @@ pub struct TransportSender<MyState: State> {
     prng: Prng,
 
     mindelay_clock: u64, /* time of first pending change to current state */
+
+    /* SIGKILL-safe client checkpointing: cap wire ack_num/throwaway_num to the
+    latest persisted checkpoint, and ensure newly allocated state numbers stay
+    strictly above any state number the killed process could have sent. */
+    max_wire_ack_num: u64,
+    max_wire_throwaway_num: u64,
+    min_next_state_num: u64,
 }
 
 impl<MyState: State> TransportSender<MyState> {
@@ -115,6 +137,9 @@ impl<MyState: State> TransportSender<MyState> {
             last_heard: 0,
             prng: Prng::new(),
             mindelay_clock: u64::MAX,
+            max_wire_ack_num: u64::MAX,
+            max_wire_throwaway_num: u64::MAX,
+            min_next_state_num: 0,
         }
     }
 
@@ -259,7 +284,13 @@ impl<MyState: State> TransportSender<MyState> {
 
         assert!(now >= self.next_ack_time);
 
-        let mut new_num = self.sent_states.last().expect("sent_states not empty").num + 1;
+        let mut new_num = self
+            .sent_states
+            .last()
+            .expect("sent_states not empty")
+            .num
+            .saturating_add(1)
+            .max(self.min_next_state_num);
 
         /* special case for shutdown sequence */
         if self.shutdown_in_progress {
@@ -299,7 +330,7 @@ impl<MyState: State> TransportSender<MyState> {
             back.num
         } else {
             /* new state */
-            back.num + 1
+            back.num.saturating_add(1).max(self.min_next_state_num)
         };
 
         /* special case for shutdown sequence */
@@ -375,12 +406,22 @@ impl<MyState: State> TransportSender<MyState> {
         diff: &[u8],
         new_num: u64,
     ) -> Result<(), Error> {
+        let wire_ack_num = if self.ack_num == u64::MAX {
+            u64::MAX
+        } else {
+            self.ack_num.min(self.max_wire_ack_num)
+        };
+        let wire_throwaway_num = if self.shutdown_in_progress {
+            self.sent_states[0].num
+        } else {
+            self.sent_states[0].num.min(self.max_wire_throwaway_num)
+        };
         let inst = Instruction {
             protocol_version: Some(MOSH_PROTOCOL_VERSION),
             old_num: Some(self.sent_states[self.assumed_receiver_state].num),
             new_num: Some(new_num),
-            ack_num: Some(self.ack_num),
-            throwaway_num: Some(self.sent_states[0].num),
+            ack_num: Some(wire_ack_num),
+            throwaway_num: Some(wire_throwaway_num),
             diff: Some(diff.to_vec()),
             chaff: Some(self.make_chaff()?),
         };
@@ -558,5 +599,105 @@ impl<MyState: State> TransportSender<MyState> {
     /// Minimum ms to collect changes before sending.
     pub fn set_send_delay(&mut self, new_delay: u32) {
         self.send_mindelay = new_delay;
+    }
+
+    /// Schedules an empty ack on the next `tick()` (used when probing a
+    /// persisted session for liveness so retries happen faster than
+    /// `ACK_INTERVAL`).
+    pub fn force_ack_now(&mut self) {
+        self.next_ack_time = timestamp();
+    }
+
+    /// Caps wire `ack_num` and `throwaway_num` to the latest persisted
+    /// checkpoint so `mosh-server` never discards a reference state that a
+    /// SIGKILL-recovered client still depends on. Passing `u64::MAX` disables
+    /// capping.
+    pub fn set_persisted_watermarks(&mut self, max_ack_num: u64, max_throwaway_num: u64) {
+        self.max_wire_ack_num = max_ack_num;
+        self.max_wire_throwaway_num = max_throwaway_num;
+    }
+
+    /// Last instruction id assigned by the fragmenter.
+    pub fn next_instruction_id(&self) -> u64 {
+        self.fragmenter.next_instruction_id()
+    }
+
+    /// Next client state number that would be allocated for a new state.
+    pub fn next_state_num(&self) -> u64 {
+        self.sent_states
+            .last()
+            .expect("sent_states not empty")
+            .num
+            .saturating_add(1)
+            .max(self.min_next_state_num)
+    }
+
+    /// Captures the sender's rationalized state for session persistence.
+    pub fn snapshot(&mut self) -> SenderSnapshot {
+        self.rationalize_states();
+        SenderSnapshot {
+            next_instruction_id: self.fragmenter.next_instruction_id(),
+            ack_num: self.ack_num,
+            sent_states: self
+                .sent_states
+                .iter()
+                .map(|s| (s.num, s.state.init_diff()))
+                .collect(),
+            current_state: self.current_state.init_diff(),
+            min_next_state_num: self.next_state_num(),
+        }
+    }
+
+    /// Reconstructs a `TransportSender` from a persisted `SenderSnapshot`.
+    pub fn from_snapshot(
+        snapshot: &SenderSnapshot,
+        decode: impl Fn(&[u8]) -> Result<MyState, CryptoError>,
+    ) -> Result<TransportSender<MyState>, CryptoError> {
+        let Some((base_num, base_data)) = snapshot.sent_states.first() else {
+            return Err(CryptoError::new("Persisted sender has no sent states."));
+        };
+        if *base_num == u64::MAX {
+            return Err(CryptoError::new("Persisted sender was shutting down."));
+        }
+        let now = timestamp();
+        // Keep only the acknowledged base state `sent_states[0]`: all unacked
+        // events live in `current_state`, and `min_next_state_num` guarantees
+        // the next state sent after resume has a strictly fresh state number.
+        let old_ts = now.saturating_sub(60_000);
+        let max_saved_num = snapshot
+            .sent_states
+            .iter()
+            .map(|(n, _)| *n)
+            .max()
+            .unwrap_or(*base_num);
+        if max_saved_num == u64::MAX {
+            return Err(CryptoError::new("Persisted sender was shutting down."));
+        }
+        let sent_states = vec![TimestampedState::new(old_ts, *base_num, decode(base_data)?)];
+        let current_state = decode(&snapshot.current_state)?;
+        let min_next_state_num = snapshot
+            .min_next_state_num
+            .max(max_saved_num.saturating_add(1));
+        Ok(TransportSender {
+            current_state,
+            sent_states,
+            assumed_receiver_state: 0,
+            fragmenter: Fragmenter::with_next_instruction_id(snapshot.next_instruction_id),
+            next_ack_time: now,
+            next_send_time: now,
+            verbose: 0,
+            shutdown_in_progress: false,
+            shutdown_tries: 0,
+            shutdown_start: u64::MAX,
+            ack_num: snapshot.ack_num,
+            pending_data_ack: false,
+            send_mindelay: 8,
+            last_heard: 0,
+            prng: Prng::new(),
+            mindelay_clock: u64::MAX,
+            max_wire_ack_num: u64::MAX,
+            max_wire_throwaway_num: u64::MAX,
+            min_next_state_num,
+        })
     }
 }

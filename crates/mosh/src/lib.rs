@@ -47,4 +47,5 @@ pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod client;
 pub mod launcher;
 pub mod server;
+pub mod session;
 pub mod statesync;

@@ -41,6 +41,7 @@ pub mod terminaloverlay;
 use mosh_platform::{errln, errp, outln};
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::PathBuf;
 
 use mosh_network::Error;
 use mosh_platform::coredump::disable_dumping_core;
@@ -48,6 +49,7 @@ use mosh_platform::locale::set_native_locale;
 
 use stmclient::STMClient;
 
+use crate::session;
 use crate::BUILD_VERSION;
 
 /// `PACKAGE_STRING` of this port; `BUILD_VERSION` is `crate::BUILD_VERSION`.
@@ -68,7 +70,7 @@ fn print_usage(file: &mut dyn Write, argv0: &str) {
     print_version(file);
     let _ = write!(
         file,
-        "\nUsage: {argv0} [-# 'ARGS'] IP PORT\n       {argv0} -c\n"
+        "\nUsage: {argv0} [-# 'ARGS'] IP PORT\n       {argv0} --resume FILE\n       {argv0} -c\n"
     );
 }
 
@@ -97,11 +99,13 @@ fn print_colorcount() -> ! {
     }
 }
 
-/// Upstream `getopt( argc, argv, "#:cv" )` with GNU argument permutation:
-/// options may follow the operands, `--` ends options. Returns the verbose
-/// count and the operands; exits on `-c` and on errors, as upstream.
-fn parse_options(argv0: &str, args: &[String]) -> (u32, Vec<String>) {
+/// Upstream `getopt( argc, argv, "#:cv" )` with GNU argument permutation, plus
+/// mosh-rs `--resume FILE` / `--resume=FILE`: options may follow the operands,
+/// `--` ends options. Returns the verbose count, optional resume path, and the
+/// operands; exits on `-c` and on errors, as upstream.
+fn parse_options(argv0: &str, args: &[String]) -> (u32, Option<PathBuf>, Vec<String>) {
     let mut verbose = 0;
+    let mut resume_file: Option<PathBuf> = None;
     let mut operands = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -110,6 +114,25 @@ fn parse_options(argv0: &str, args: &[String]) -> (u32, Vec<String>) {
         if arg == "--" {
             operands.extend(args[i..].iter().cloned());
             break;
+        }
+        if let Some(val) = arg.strip_prefix("--resume=") {
+            if val.is_empty() {
+                errln!("{argv0}: option '--resume' requires an argument");
+                print_usage(&mut std::io::stderr(), argv0);
+                std::process::exit(1);
+            }
+            resume_file = Some(PathBuf::from(val));
+            continue;
+        }
+        if arg == "--resume" {
+            if i == args.len() {
+                errln!("{argv0}: option '--resume' requires an argument");
+                print_usage(&mut std::io::stderr(), argv0);
+                std::process::exit(1);
+            }
+            resume_file = Some(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
         }
         if !arg.starts_with('-') || arg == "-" {
             operands.push(arg.clone());
@@ -142,7 +165,7 @@ fn parse_options(argv0: &str, args: &[String]) -> (u32, Vec<String>) {
             k += 1;
         }
     }
-    (verbose, operands)
+    (verbose, resume_file, operands)
 }
 
 /// Thread name of the panic hook's message: the default hook prints it.
@@ -179,28 +202,7 @@ pub fn main() -> i32 {
         }
     }
 
-    let (verbose, operands) = parse_options(&argv0, &argv[1..]);
-
-    if operands.len() != 2 {
-        print_usage(&mut std::io::stderr(), &argv0);
-        std::process::exit(1);
-    }
-
-    let ip = &operands[0];
-    let desired_port = &operands[1];
-
-    /* Sanity-check arguments */
-    if !desired_port.bytes().all(|b| b.is_ascii_digit()) {
-        errp!("{argv0}: Bad UDP port ({desired_port})\n\n");
-        print_usage(&mut std::io::stderr(), &argv0);
-        std::process::exit(1);
-    }
-
-    /* Read key from environment */
-    let Some(env_key) = std::env::var_os("MOSH_KEY") else {
-        errln!("MOSH_KEY environment variable not found.");
-        std::process::exit(1);
-    };
+    let (verbose, resume_file, operands) = parse_options(&argv0, &argv[1..]);
 
     /* Read prediction preference */
     let predict_mode = std::env::var("MOSH_PREDICTION_DISPLAY").ok();
@@ -210,32 +212,131 @@ pub fn main() -> i32 {
     let predict_overwrite = std::env::var("MOSH_PREDICTION_OVERWRITE").ok();
     /* can be NULL */
 
-    /* mosh-rs scrollback (PLAN.md 6.4): `mosh --scrollback` sets it */
-    let scrollback = std::env::var_os("MOSH_SCROLLBACK").is_some_and(|v| v == "1");
+    let mut client = if let Some(path) = resume_file {
+        let saved = match session::load_session(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                errln!(
+                    "{argv0}: Failed to load persisted session {}: {e}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        let lock = match session::acquire_session_lock(&saved.id) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                errln!(
+                    "{argv0}: Session {} is currently active in another mosh-client.",
+                    saved.id
+                );
+                std::process::exit(1);
+            }
+            Err(_) => None,
+        };
+        // If resuming from a custom file outside the standard session dir,
+        // remove it once claimed; standard files stay locked and are
+        // immediately overwritten with a fresh nonce window in `main_init`.
+        if session::session_path(&saved.id).ok().as_deref() != Some(path.as_path()) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if !saved.term_init && std::env::var_os("MOSH_NO_TERM_INIT").is_none() {
+            std::env::set_var("MOSH_NO_TERM_INIT", "1");
+        }
+        let eff_predict = predict_mode.or_else(|| saved.predict_mode.clone());
+        let eff_overwrite = predict_overwrite.or_else(|| saved.predict_overwrite.clone());
 
-    let key = env_key.to_string_lossy().into_owned();
+        /* Adopt native locale */
+        set_native_locale();
+        install_panic_hook();
 
-    std::env::remove_var("MOSH_KEY");
+        STMClient::from_persisted(
+            saved,
+            lock,
+            eff_predict.as_deref(),
+            verbose,
+            eff_overwrite.as_deref(),
+        )
+    } else {
+        if operands.len() != 2 {
+            print_usage(&mut std::io::stderr(), &argv0);
+            std::process::exit(1);
+        }
 
-    /* Adopt native locale */
-    set_native_locale();
+        let ip = &operands[0];
+        let desired_port = &operands[1];
 
-    install_panic_hook();
+        /* Sanity-check arguments */
+        if !desired_port.bytes().all(|b| b.is_ascii_digit()) {
+            errp!("{argv0}: Bad UDP port ({desired_port})\n\n");
+            print_usage(&mut std::io::stderr(), &argv0);
+            std::process::exit(1);
+        }
 
-    let mut client = STMClient::new(
-        ip,
-        desired_port,
-        &key,
-        predict_mode.as_deref(),
-        verbose,
-        predict_overwrite.as_deref(),
-        scrollback,
-    );
+        /* Read key from environment */
+        let Some(env_key) = std::env::var_os("MOSH_KEY") else {
+            errln!("MOSH_KEY environment variable not found.");
+            std::process::exit(1);
+        };
+
+        /* mosh-rs scrollback (PLAN.md 6.4): `mosh --scrollback` sets it */
+        let scrollback = std::env::var_os("MOSH_SCROLLBACK").is_some_and(|v| v == "1");
+
+        /* Session persistence metadata passed by `mosh` launcher (optional) */
+        let session_target = std::env::var("MOSH_SESSION_TARGET").ok();
+        let session_command = std::env::var("MOSH_SESSION_COMMAND")
+            .ok()
+            .map(|s| session::decode_command(&s))
+            .unwrap_or_default();
+        std::env::remove_var("MOSH_SESSION_TARGET");
+        std::env::remove_var("MOSH_SESSION_COMMAND");
+
+        let key = env_key.to_string_lossy().into_owned();
+
+        std::env::remove_var("MOSH_KEY");
+
+        /* Adopt native locale */
+        set_native_locale();
+
+        install_panic_hook();
+
+        let mut c = STMClient::new(
+            ip,
+            desired_port,
+            &key,
+            predict_mode.as_deref(),
+            verbose,
+            predict_overwrite.as_deref(),
+            scrollback,
+        );
+        if let Some(target) = session_target {
+            if !target.is_empty() {
+                c.set_session_metadata(target, session_command);
+            }
+        }
+        c
+    };
+
     client.init();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| client.main()));
     let success = match result {
         Ok(result) => {
+            match &result {
+                Ok(_) => {}
+                Err(Error::Network(_)) => {
+                    client.mark_unexpected_exit("network error");
+                }
+                Err(Error::Crypto(e)) => {
+                    if e.text.contains("Counter wrapped")
+                        || e.text.contains("Encrypted 2^47 blocks")
+                    {
+                        client.mark_crypto_exhausted();
+                    } else {
+                        client.mark_unexpected_exit("crypto error");
+                    }
+                }
+            }
             client.shutdown();
             match result {
                 Ok(success) => success,
@@ -251,8 +352,13 @@ pub fn main() -> i32 {
         }
         // The panic hook restored the terminal and printed the message;
         // drawing a last frame now would land on the user's normal screen.
-        Err(_) => false,
+        Err(_) => {
+            client.persist_after_panic();
+            false
+        }
     };
+
+    mosh_platform::select::notify_console_exit_done();
 
     outln!("[mosh is exiting.]");
     let _ = std::io::stdout().flush();

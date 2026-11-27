@@ -144,6 +144,18 @@ pub fn unique() -> Result<u64, CryptoError> {
     Ok(rv)
 }
 
+/// The next unused packet sequence number from `unique()` (for persisting a
+/// client session so a resumed process never reuses an OCB nonce).
+pub fn current_unique() -> u64 {
+    UNIQUE_COUNTER.load(Ordering::Relaxed)
+}
+
+/// Advances the `unique()` counter to at least `min_next` (when resuming a
+/// persisted client session).
+pub fn advance_unique(min_next: u64) {
+    UNIQUE_COUNTER.fetch_max(min_next, Ordering::Relaxed);
+}
+
 /// The 128-bit session key, printed as 22 base64 characters (`Crypto::Base64Key`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Base64Key {
@@ -294,6 +306,21 @@ impl Session {
             ctx: ae_init(s_key.data()),
             blocks_encrypted: 0,
         }
+    }
+
+    /// A resumed session for `s_key` carrying forward `blocks_encrypted` so
+    /// the 2^47 OCB block limit remains enforced across restarts.
+    pub fn with_blocks_encrypted(s_key: Base64Key, blocks_encrypted: u64) -> Session {
+        Session {
+            key: s_key,
+            ctx: ae_init(s_key.data()),
+            blocks_encrypted,
+        }
+    }
+
+    /// Number of 16-byte AES blocks encrypted under this key so far.
+    pub fn blocks_encrypted(&self) -> u64 {
+        self.blocks_encrypted
     }
 
     /// The session key.

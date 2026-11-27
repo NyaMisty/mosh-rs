@@ -308,10 +308,34 @@ impl ReceivedScrollback {
         }
     }
 
+    /// Reconstructs a `ReceivedScrollback` from a persisted client session.
+    pub fn from_saved(
+        next_index: u64,
+        lost: u64,
+        pending: VecDeque<(u64, Vec<u8>)>,
+    ) -> ReceivedScrollback {
+        ReceivedScrollback {
+            pending,
+            next_index: next_index.max(1),
+            lost,
+        }
+    }
+
     /// Takes the lines received since the last call, oldest first, each with
     /// its number. Numbers are consecutive except where lines were lost.
     pub fn take_pending(&mut self) -> VecDeque<(u64, Vec<u8>)> {
         std::mem::take(&mut self.pending)
+    }
+
+    /// Pending lines not yet rendered (for persisting a session without losing
+    /// already-received history).
+    pub fn pending(&self) -> &VecDeque<(u64, Vec<u8>)> {
+        &self.pending
+    }
+
+    /// Number of the next line not yet received (lines start at 1).
+    pub fn next_index(&self) -> u64 {
+        self.next_index
     }
 
     /// How many lines the server reported as evicted before it could send them.
@@ -430,6 +454,12 @@ impl Complete {
         self.received
             .get_or_insert_with(|| Rc::new(RefCell::new(ReceivedScrollback::new())))
             .clone()
+    }
+
+    /// mosh-rs scrollback, client: attaches an existing `ReceivedScrollback`
+    /// queue (used when restoring a persisted session).
+    pub fn attach_scrollback_receive(&mut self, received: Rc<RefCell<ReceivedScrollback>>) {
+        self.received = Some(received);
     }
 
     /// mosh-rs scrollback: lines that scrolled off up to this state.

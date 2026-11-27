@@ -105,7 +105,7 @@ jobs:
         shell: bash
         run: |
           conformance="crypto_conformance terminal_conformance terminfo_table statesync_roundtrip transport_roundtrip transport_sync udp_impair platform_tty launcher"
-          client="client_e2e prediction_e2e"
+          client="client_e2e prediction_e2e session_persistence"
           server="server_e2e detached_warning scrollback_server scrollback_hostile"
           failed=()
           run() { echo "== $*"; "$@" || failed+=("$*"); }

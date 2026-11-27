@@ -195,6 +195,7 @@ end_session() {
     tmux -S "$sock" kill-server 2> /dev/null
     [ -n "$proxy_pid" ] && kill "$proxy_pid" 2> /dev/null
     proxy_pid=
+    rm -rf "$tmp/sessions"
     kill_ours
 }
 cleanup() {
@@ -353,7 +354,7 @@ new_tmux() {
 # Starts the client through our launcher (over ssh to localhost).
 start_launcher() {
     new_tmux \
-        "env LANG=C.UTF-8 '$bin/mosh' --scrollback --server='$bin/mosh-server' $* --client='$bin/mosh-client' -p $PORT_FIRST:$((PORT_FIRST + 9)) localhost -- sh; echo '[client exited with status '\$?']'; exec sleep 1000000"
+        "env LANG=C.UTF-8 MOSH_SESSION_DIR='$tmp/sessions' '$bin/mosh' --scrollback --server='$bin/mosh-server' $* --client='$bin/mosh-client' -p $PORT_FIRST:$((PORT_FIRST + 9)) localhost -- sh; echo '[client exited with status '\$?']'; exec sleep 1000000"
 }
 
 # Starts `mosh-server new` directly and the client through udp-impair.
@@ -370,7 +371,7 @@ start_direct() {
     proxy_pid=$!
     for _ in $(seq 50); do grep -qs '^udp-impair listen=' "$tmp/proxy.out" && break; sleep 0.1; done
     new_tmux \
-        "env MOSH_KEY='$key' MOSH_SCROLLBACK=1 LANG=C.UTF-8 '$bin/mosh-client' 127.0.0.1 $listen_port; echo '[client exited with status '\$?']'; exec sleep 1000000"
+        "env MOSH_KEY='$key' MOSH_SCROLLBACK=1 MOSH_SESSION_DIR='$tmp/sessions' LANG=C.UTF-8 '$bin/mosh-client' 127.0.0.1 $listen_port; echo '[client exited with status '\$?']'; exec sleep 1000000"
 }
 
 # The remote shell is sh, whose prompt is "$ ".

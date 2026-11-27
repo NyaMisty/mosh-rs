@@ -210,3 +210,141 @@ pub mod host_buffers {
         pub echo_ack_num: Option<u64>,
     }
 }
+
+/// Client-side persisted session state (mosh-rs extension; never sent on the wire).
+pub mod session_buffers {
+    /// One serialized client-to-server `UserStream` state.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SavedUserState {
+        /// SSP state number.
+        #[prost(uint64, tag = "1")]
+        pub num: u64,
+        /// `UserMessage` protobuf bytes (`UserStream::init_diff`).
+        #[prost(bytes = "vec", tag = "2")]
+        pub diff: Vec<u8>,
+    }
+
+    /// One serialized server-to-client `Complete` terminal state.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SavedTerminalState {
+        /// SSP state number.
+        #[prost(uint64, tag = "1")]
+        pub num: u64,
+        /// Framebuffer width in columns.
+        #[prost(uint32, tag = "2")]
+        pub width: u32,
+        /// Framebuffer height in rows.
+        #[prost(uint32, tag = "3")]
+        pub height: u32,
+        /// `HostMessage` protobuf bytes (`Complete::init_diff`).
+        #[prost(bytes = "vec", tag = "4")]
+        pub diff: Vec<u8>,
+    }
+
+    /// One received-but-not-yet-rendered scrollback line.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SavedScrollbackLine {
+        /// 1-based line number from the server.
+        #[prost(uint64, tag = "1")]
+        pub index: u64,
+        /// Rendered ANSI line bytes.
+        #[prost(bytes = "vec", tag = "2")]
+        pub line: Vec<u8>,
+    }
+
+    /// Full persisted state of a mosh client session.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PersistedSession {
+        /// Schema version.
+        #[prost(uint32, tag = "1")]
+        pub version: u32,
+        /// Short hex identifier for this session.
+        #[prost(string, tag = "2")]
+        pub id: String,
+        /// Original `[user@]host` target passed to `mosh` (or server IP if run directly).
+        #[prost(string, tag = "3")]
+        pub target: String,
+        /// Remote command arguments (empty for a login shell).
+        #[prost(string, repeated, tag = "4")]
+        pub command: Vec<String>,
+        /// Server IP address.
+        #[prost(string, tag = "5")]
+        pub ip: String,
+        /// Server UDP port.
+        #[prost(string, tag = "6")]
+        pub port: String,
+        /// 22-character base64 AES-128-OCB3 session key.
+        #[prost(string, tag = "7")]
+        pub key: String,
+        /// Unix timestamp (seconds) when the session was originally started.
+        #[prost(uint64, tag = "8")]
+        pub created_at_unix: u64,
+        /// Unix timestamp (seconds) when this snapshot was saved.
+        #[prost(uint64, tag = "9")]
+        pub saved_at_unix: u64,
+        /// Human-readable reason the session was persisted (e.g. `SIGHUP`, `SIGTERM`).
+        #[prost(string, tag = "10")]
+        pub exit_reason: String,
+
+        /// Saved `MOSH_PREDICTION_DISPLAY` preference.
+        #[prost(string, optional, tag = "11")]
+        pub predict_mode: Option<String>,
+        /// Saved `MOSH_PREDICTION_OVERWRITE` preference.
+        #[prost(string, optional, tag = "12")]
+        pub predict_overwrite: Option<String>,
+        /// Whether terminal init (`MOSH_NO_TERM_INIT` unset) was enabled.
+        #[prost(bool, tag = "13")]
+        pub term_init: bool,
+
+        /// Scrollback mode (`0 = Off`, `1 = Pending`, `2 = On`).
+        #[prost(uint32, tag = "14")]
+        pub scrollback_mode: u32,
+        /// Next scrollback line number expected by `STMClient::inject_history`.
+        #[prost(uint64, tag = "15")]
+        pub scrollback_next_line: u64,
+        /// Dropped scrollback line count already displayed by `STMClient`.
+        #[prost(uint64, tag = "16")]
+        pub scrollback_lost_shown: u64,
+        /// Next scrollback line number expected by `ReceivedScrollback`.
+        #[prost(uint64, tag = "17")]
+        pub scrollback_received_next_index: u64,
+        /// Dropped scrollback line count recorded by `ReceivedScrollback`.
+        #[prost(uint64, tag = "18")]
+        pub scrollback_received_lost: u64,
+        /// Scrollback lines received from the server but not yet injected into host history.
+        #[prost(message, repeated, tag = "19")]
+        pub pending_scrollback: Vec<SavedScrollbackLine>,
+
+        /// Next unused outgoing packet sequence number.
+        #[prost(uint64, tag = "20")]
+        pub next_tx_seq: u64,
+        /// Next expected incoming packet sequence number from the server.
+        #[prost(uint64, tag = "21")]
+        pub expected_receiver_seq: u64,
+        /// Total AES blocks encrypted under `key` so far.
+        #[prost(uint64, tag = "22")]
+        pub blocks_encrypted: u64,
+
+        /// Last instruction ID assigned by `Fragmenter`.
+        #[prost(uint64, tag = "23")]
+        pub next_instruction_id: u64,
+        /// Highest server state number acknowledged by the client.
+        #[prost(uint64, tag = "24")]
+        pub ack_num: u64,
+        /// Client-to-server `UserStream` states from acknowledged `sent_states[0]` onwards.
+        #[prost(message, repeated, tag = "25")]
+        pub sent_states: Vec<SavedUserState>,
+        /// Current unsent `UserStream` state.
+        #[prost(bytes = "vec", tag = "26")]
+        pub current_sent_state: Vec<u8>,
+
+        /// Server-to-client `Complete` terminal states kept by the receiver.
+        #[prost(message, repeated, tag = "27")]
+        pub received_states: Vec<SavedTerminalState>,
+
+        /// Minimum next client state number to allocate after resume (window
+        /// reservation for SIGKILL-safe runtime checkpoints).
+        #[prost(uint64, tag = "28")]
+        pub min_next_state_num: u64,
+    }
+}

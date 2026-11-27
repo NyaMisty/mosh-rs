@@ -409,6 +409,37 @@ impl Connection {
         Ok(c)
     }
 
+    /// Resumed client constructor: restores receiver replay protection and
+    /// OCB block counter from a persisted session.
+    pub fn new_client_resumed(
+        key_str: &str,
+        ip: &str,
+        port: &str,
+        expected_receiver_seq: u64,
+        blocks_encrypted: u64,
+    ) -> Result<Connection, Error> {
+        let mut c = Connection::new_client(key_str, ip, port)?;
+        c.session = Session::with_blocks_encrypted(c.key, blocks_encrypted);
+        c.expected_receiver_seq = expected_receiver_seq;
+        Ok(c)
+    }
+
+    /// Next expected packet sequence number from the peer (replay protection).
+    pub fn expected_receiver_seq(&self) -> u64 {
+        self.expected_receiver_seq
+    }
+
+    /// AES blocks encrypted under the session key so far.
+    pub fn blocks_encrypted(&self) -> u64 {
+        self.session.blocks_encrypted()
+    }
+
+    /// Whether at least one valid authenticated packet has been received on
+    /// this connection.
+    pub fn has_heard_from_remote(&self) -> bool {
+        self.last_heard != u64::MAX
+    }
+
     fn set_mtu(&mut self, ipv6: bool) {
         self.mtu = if ipv6 {
             Connection::DEFAULT_IPV6_MTU - Connection::IPV6_HEADER_LEN

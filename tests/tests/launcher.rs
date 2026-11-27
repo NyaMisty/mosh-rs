@@ -380,7 +380,7 @@ exit "${FAKE_SSH_EXIT:-0}"
 "#;
         let client = r#"#!/bin/sh
 if [ "$1" = "-c" ]; then printf '%b' "${FAKE_COLORS-256\n}"; exit "${FAKE_COLORS_EXIT:-0}"; fi
-{ for a in "$@"; do printf 'arg %s\n' "$a"; done; env | grep '^MOSH_' | grep -v '^MOSH_CLIENT_PID=' | sort; } > "$FAKE_DIR/client.log"
+{ for a in "$@"; do printf 'arg %s\n' "$a"; done; env | grep '^MOSH_' | grep -v -E '^MOSH_(CLIENT_PID|SESSION_)' | sort; } > "$FAKE_DIR/client.log"
 "#;
         for (name, text) in [("fakessh", ssh), ("fakeclient", client)] {
             let path = dir.join(name);
@@ -426,6 +426,7 @@ fn observe(bin: &str, args: &[&str], env: &[(&str, &str)], tag: &str) -> String 
         .env("TERM", "xterm-256color")
         .env("LANG", "C.UTF-8")
         .env("FAKE_DIR", &out_dir)
+        .env("MOSH_SESSION_DIR", out_dir.join("sessions"))
         .env_remove("MOSH_PREDICTION_DISPLAY")
         .stdin(Stdio::null());
     for name in ["LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"] {
@@ -623,7 +624,7 @@ fn options_and_messages_match_mosh_pl() {
         )
         .replace(
             "\n\n        --local ",
-            "\n\n        --scrollback         keep the session's output in this terminal's\n                                scrollback (needs a mosh-rs server)\n\n        --local ",
+            "\n\n        --scrollback         keep the session's output in this terminal's\n                                scrollback (needs a mosh-rs server)\n\n        --new                always start a new session (do not auto-resume)\n        --resume[=ID]        resume a persisted session (by ID, target, or latest)\n        --sessions           list persisted sessions and exit\n\n        --local ",
         );
     assert_eq!(
         help(&ours),

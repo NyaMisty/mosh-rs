@@ -1714,4 +1714,9 @@ impl Framebuffer {
     pub fn get_bell_count(&self) -> u32 {
         self.bell_count
     }
+    /// Sets the bell count (used when initializing the local framebuffer on
+    /// session resume so old bells are not re-rung).
+    pub fn set_bell_count(&mut self, count: u32) {
+        self.bell_count = count;
+    }
 }

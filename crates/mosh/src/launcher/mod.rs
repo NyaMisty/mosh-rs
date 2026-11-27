@@ -44,11 +44,14 @@ use mosh_platform::{errln, errp, outp};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::Path;
 use std::process::{exit, Command, Stdio};
 
 use mosh_platform::locale::LOCALE_VARS;
 use mosh_platform::netdb;
 use mosh_platform::process;
+
+use crate::session::{self, ProbeResult, DEFAULT_RESUME_TIMEOUT_MS};
 
 /// Perl `die` exits with `$!` when it is set, else 255. Before ssh runs that
 /// is 255 in practice (checked against /usr/bin/mosh: bad -p gives 255).
@@ -105,6 +108,10 @@ fn usage(argv0: &str) -> String {
 
         --scrollback         keep the session's output in this terminal's
                                 scrollback (needs a mosh-rs server)
+
+        --new                always start a new session (do not auto-resume)
+        --resume[=ID]        resume a persisted session (by ID, target, or latest)
+        --sessions           list persisted sessions and exit
 
         --local              run mosh-server locally without using ssh
 
@@ -462,10 +469,13 @@ enum Spec {
     Negatable,
     /// `=s`: a mandatory string value.
     Value,
+    /// `:s`: an optional inline `=VALUE`; without `=`, value is empty.
+    OptionalValue,
 }
 
 /// mosh.pl lines 155-174 in order (names and aliases, lowercase), plus
-/// `--scrollback` (mosh-rs only, PLAN section 6).
+/// `--scrollback` (mosh-rs only, PLAN section 6) and session persistence
+/// options (`--new`, `--resume`, `--sessions`).
 const OPTIONS: &[(&[&str], Spec)] = &[
     (&["client"], Spec::Value),
     (&["server"], Spec::Value),
@@ -488,6 +498,9 @@ const OPTIONS: &[(&[&str], Spec)] = &[
     (&["bind-server"], Spec::Value),
     (&["experimental-remote-ip"], Spec::Value),
     (&["scrollback"], Spec::Flag),
+    (&["new"], Spec::Flag),
+    (&["resume"], Spec::OptionalValue),
+    (&["sessions"], Spec::Flag),
 ];
 
 /// One option from the command line: the first name of its spec, whether
@@ -582,6 +595,8 @@ fn get_options(args: &[String]) -> Option<(Vec<Opt>, Vec<String>)> {
                     }
                 },
             }
+        } else if spec == Spec::OptionalValue {
+            inline.unwrap_or_default().to_string()
         } else {
             if inline.is_some() {
                 errln!("Option {} does not take an argument", hit.0);
@@ -597,6 +612,80 @@ fn get_options(args: &[String]) -> Option<(Vec<Opt>, Vec<String>)> {
         });
     }
     ok.then_some((opts, positional))
+}
+
+fn print_sessions() {
+    let sessions = session::list_sessions();
+    if sessions.is_empty() {
+        outp!("No persisted mosh sessions.\n");
+        return;
+    }
+    let now = session::unix_now();
+    outp!(
+        "{:<10} {:<20} {:<22} {:<10} {:<12} COMMAND\n",
+        "ID",
+        "TARGET",
+        "ADDRESS",
+        "SAVED",
+        "REASON"
+    );
+    for (_, s) in sessions {
+        let addr = format!("{}:{}", s.ip, s.port);
+        let age = session::format_age(s.saved_at_unix, now);
+        let cmd = if s.command.is_empty() {
+            "-".to_string()
+        } else {
+            s.command.join(" ")
+        };
+        let reason = if s.exit_reason.is_empty() {
+            "-"
+        } else {
+            s.exit_reason.as_str()
+        };
+        outp!(
+            "{:<10} {:<20} {:<22} {:<10} {:<12} {cmd}\n",
+            s.id,
+            s.target,
+            addr,
+            age,
+            reason
+        );
+    }
+}
+
+fn resume_timeout_ms() -> u64 {
+    std::env::var("MOSH_RESUME_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_RESUME_TIMEOUT_MS)
+}
+
+fn exec_resumed_client(
+    argv0: &str,
+    client: &str,
+    cmdline: &[String],
+    path: &Path,
+    explicit_predict: Option<&str>,
+    overwrite: bool,
+    term_init: bool,
+) -> ! {
+    let mut client_cmd = Command::new(client);
+    client_cmd
+        .arg(format!("-# {} |", cmdline.join(" ")))
+        .arg("--resume")
+        .arg(path);
+    if let Some(p) = explicit_predict {
+        client_cmd.env("MOSH_PREDICTION_DISPLAY", p);
+    }
+    if overwrite {
+        client_cmd.env("MOSH_PREDICTION_OVERWRITE", "yes");
+    }
+    if !term_init {
+        client_cmd.env("MOSH_NO_TERM_INIT", "1");
+    }
+    let err = process::exec(&mut client_cmd);
+    die(&format!("{argv0}: Cannot exec {client}: {err}\n"), DIE);
 }
 
 /// Run the launcher with the process arguments; never returns.
@@ -621,6 +710,9 @@ pub fn main() -> ! {
     let mut version = false;
     let mut fake_proxy_opt: Option<bool> = None;
     let mut scrollback = false;
+    let mut force_new = false;
+    let mut resume_opt: Option<String> = None;
+    let mut list_sessions_flag = false;
 
     let Some((opts, mut positional)) = get_options(&cmdline) else {
         die(&usage(&argv0), DIE);
@@ -648,6 +740,9 @@ pub fn main() -> ! {
             "bind-server" => bind_ip = Some(opt.value),
             "experimental-remote-ip" => use_remote_ip = opt.value,
             "scrollback" => scrollback = true,
+            "new" => force_new = true,
+            "resume" => resume_opt = Some(opt.value),
+            "sessions" => list_sessions_flag = true,
             other => unreachable!("option {other} is in OPTIONS but not handled"),
         }
     }
@@ -660,7 +755,13 @@ pub fn main() -> ! {
         outp!("{}", version_message());
         exit(0);
     }
+    if list_sessions_flag {
+        print_sessions();
+        exit(0);
+    }
 
+    let predict_overridden =
+        predict.is_some() || std::env::var_os("MOSH_PREDICTION_DISPLAY").is_some();
     let predict = match predict {
         Some(p) => {
             predict_check(&argv0, &p, false);
@@ -698,11 +799,104 @@ pub fn main() -> ! {
         fake_proxy(&argv0, &family, host, port);
     }
 
+    if let Some(resume_val) = resume_opt {
+        let (query, cmd_filter): (Option<&str>, &[String]) = if !resume_val.is_empty() {
+            (Some(resume_val.as_str()), positional.as_slice())
+        } else if !positional.is_empty() {
+            (Some(positional[0].as_str()), &positional[1..])
+        } else {
+            (None, &[])
+        };
+        match session::find_session_by_query(query, cmd_filter) {
+            Ok((path, saved)) => {
+                errln!(
+                    "{argv0}: Resuming session {} ({} at {}:{})",
+                    saved.id,
+                    saved.target,
+                    saved.ip,
+                    saved.port
+                );
+                exec_resumed_client(
+                    &argv0,
+                    &client,
+                    &cmdline,
+                    &path,
+                    predict_overridden.then_some(predict.as_str()),
+                    overwrite,
+                    term_init,
+                );
+            }
+            Err(msg) => die(&format!("{argv0}: {msg}\n"), 1),
+        }
+    }
+
     if positional.is_empty() || ssh.is_empty() {
         die(&usage(&argv0), DIE);
     }
     let mut userhost = positional.remove(0);
+    let orig_userhost = userhost.clone();
     let command = positional;
+    let orig_command = command.clone();
+
+    /* Auto-resume a matching persisted session unless --new was requested. */
+    if !force_new {
+        if let Some((_, saved)) =
+            session::find_matching_session(&orig_userhost, &orig_command, port_request.as_deref())
+        {
+            errln!(
+                "{argv0}: Found saved session {} for {} ({}:{}), reconnecting...",
+                saved.id,
+                saved.target,
+                saved.ip,
+                saved.port
+            );
+            match session::probe_and_refresh(&saved, resume_timeout_ms()) {
+                ProbeResult::Alive(refreshed) => match session::save_session(&refreshed) {
+                    Ok(path) => exec_resumed_client(
+                        &argv0,
+                        &client,
+                        &cmdline,
+                        &path,
+                        predict_overridden.then_some(predict.as_str()),
+                        overwrite,
+                        term_init,
+                    ),
+                    Err(e) => {
+                        errln!(
+                            "{argv0}: Could not update saved session {} ({e}); starting a new session.",
+                            saved.id
+                        );
+                        session::delete_session(&saved.id);
+                    }
+                },
+                ProbeResult::RemoteShutdown => {
+                    session::delete_session(&saved.id);
+                    errln!(
+                        "{argv0}: Saved session {} ended on server; starting a new session.",
+                        saved.id
+                    );
+                }
+                ProbeResult::Timeout => {
+                    session::delete_session(&saved.id);
+                    errln!(
+                        "{argv0}: Saved session {} did not respond; starting a new session.",
+                        saved.id
+                    );
+                }
+                ProbeResult::Interrupted(updated) => {
+                    let _ = session::save_session(&updated);
+                    exit(130);
+                }
+                ProbeResult::Error(msg) => {
+                    session::delete_session(&saved.id);
+                    errln!(
+                        "{argv0}: Could not resume saved session {} ({msg}); starting a new session.",
+                        saved.id
+                    );
+                }
+            }
+        }
+    }
     let mut bind_arguments: Vec<String> = Vec::new();
     match bind_ip.as_deref() {
         None => {}
@@ -969,6 +1163,15 @@ pub fn main() -> ! {
     /* mosh-rs scrollback (PLAN.md 6.4): the client asks the server for history */
     if scrollback {
         client_cmd.env("MOSH_SCROLLBACK", "1");
+    }
+    /* Session persistence metadata: target and command so unexpected exits can
+    be matched automatically on a later `mosh` invocation. */
+    client_cmd.env("MOSH_SESSION_TARGET", &orig_userhost);
+    if !orig_command.is_empty() {
+        client_cmd.env(
+            "MOSH_SESSION_COMMAND",
+            session::encode_command(&orig_command),
+        );
     }
     let err = process::exec(&mut client_cmd);
     die(&format!("{argv0}: Cannot exec {client}: {err}\n"), DIE);

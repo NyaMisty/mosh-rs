@@ -62,17 +62,47 @@ static GOT_SIGNAL: [AtomicBool; MAX_SIGNAL_NUMBER + 1] =
 #[cfg(windows)]
 static CONSOLE_INTERRUPT: AtomicBool = AtomicBool::new(false);
 
-/// Windows console control handler installed by `add_signal(SIGINT)`.
-/// Ctrl+Break cannot be turned off with the input mode (only Ctrl+C can),
-/// and the default handler ends the process without running any `Drop`, so
-/// the console would stay raw. Like a SIGINT on unix, the event is turned
-/// into the client's clean shutdown, which restores the console on its way
-/// out. Other events (close, logoff, shutdown) go to the default handler.
+/// Windows: set by the console control handler for close/logoff/shutdown
+/// events, moved into `GOT_SIGNAL[SIGHUP]` by `select()`.
+#[cfg(windows)]
+static CONSOLE_HANGUP: AtomicBool = AtomicBool::new(false);
+
+/// Windows: set by the client after persisting the session and restoring the
+/// console so `console_ctrl_handler` can return promptly on window close.
+#[cfg(windows)]
+static CONSOLE_EXIT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Signals the Windows console control handler that unexpected-exit cleanup
+/// (including session persistence) has finished. No-op on Unix.
+pub fn notify_console_exit_done() {
+    #[cfg(windows)]
+    CONSOLE_EXIT_DONE.store(true, Ordering::SeqCst);
+}
+
+/// Windows console control handler installed by `add_signal(SIGINT)` /
+/// `add_signal(SIGHUP)`. Ctrl+Break and console close/logoff/shutdown events
+/// are turned into `SIGINT`/`SIGHUP` so the client can persist the session
+/// and restore the console before the process terminates.
 #[cfg(windows)]
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
-    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
     if ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_C_EVENT {
         CONSOLE_INTERRUPT.store(true, Ordering::SeqCst);
+        return 1;
+    }
+    if ctrl_type == CTRL_CLOSE_EVENT
+        || ctrl_type == CTRL_LOGOFF_EVENT
+        || ctrl_type == CTRL_SHUTDOWN_EVENT
+    {
+        CONSOLE_HANGUP.store(true, Ordering::SeqCst);
+        for _ in 0..300 {
+            if CONSOLE_EXIT_DONE.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         return 1;
     }
     0
@@ -359,9 +389,9 @@ impl Select {
         if signum == SIGWINCH && self.watched_size.is_none() {
             self.watched_size = Some(crate::tty::window_size());
         }
-        if signum == SIGINT && !self.watched_interrupt {
+        if (signum == SIGINT || signum == SIGHUP) && !self.watched_interrupt {
             // SAFETY: registers a handler with the documented signature; it
-            // only stores to an atomic.
+            // only stores to atomics and sleeps briefly on close.
             unsafe {
                 windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
                     Some(console_ctrl_handler),
@@ -425,6 +455,9 @@ impl Select {
 
         if self.watched_interrupt && CONSOLE_INTERRUPT.swap(false, Ordering::SeqCst) {
             GOT_SIGNAL[SIGINT as usize].store(true, Ordering::SeqCst);
+        }
+        if self.watched_interrupt && CONSOLE_HANGUP.swap(false, Ordering::SeqCst) {
+            GOT_SIGNAL[SIGHUP as usize].store(true, Ordering::SeqCst);
         }
         if let Some(old) = &self.watched_size {
             let now = crate::tty::window_size();

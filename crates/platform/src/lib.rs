@@ -46,6 +46,7 @@ pub mod pty;
 pub mod select;
 #[cfg(unix)]
 pub mod server;
+pub mod session_fs;
 pub mod socket;
 pub mod stdio;
 pub mod tty;

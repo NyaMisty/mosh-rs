@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-11-28
+
+### Added
+
+- Client-side automatic session persistence on unexpected exits (`SIGHUP`, `SIGTERM`, `SIGINT`, `SIGPIPE`, Windows console close/logoff/shutdown, closed PTY/stdin EOF, panic, and `SIGKILL`/crash via runtime checkpointing). Sessions are saved locally with owner-only (`0600`) permissions and an OS-level lock file while active, using reserved OCB3 nonce/sequence/instruction/state windows and ACK/throwaway watermarking so both unmodified upstream C++ `mosh-server` 1.4 and `mosh-rs` `mosh-server` seamlessly resume without wire protocol changes. Deliberate disconnects (`Ctrl-^ .` and remote `exit`) remove saved state instead of persisting.
+- Launcher auto-resume and session management flags: running `mosh [user@]host [command...]` automatically probes and reconnects to a matching saved session (falling back to a new SSH session if the server is gone or times out), plus `--new`, `--resume[=ID]`, and `--sessions`.
+
 ## [0.1.4] - 2026-11-05
 
 ### Fixed

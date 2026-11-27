@@ -55,6 +55,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
 
+use mosh_network::crypto::current_unique;
 use mosh_network::{freeze_timestamp, timestamp, Error, Transport};
 use mosh_platform::locale::{get_ctype, is_utf8_locale, locale_charset};
 use mosh_platform::select::{Select, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGTERM, SIGWINCH};
@@ -65,7 +66,18 @@ use mosh_terminal::{
 };
 
 use super::terminaloverlay::{swprintf128, DisplayPreference, OverlayManager};
+use crate::session::{self, PersistedSession, SessionLock, FORMAT_VERSION};
 use crate::statesync::{ClientCapabilities, Complete, ReceivedScrollback, UserStream};
+
+/// Margin before a reserved checkpoint window runs out at which we refresh the
+/// runtime checkpoint.
+const CHECKPOINT_WINDOW_LOW_WATER: u64 = 1024;
+/// Debounce delay (ms) before flushing a checkpoint for new server frames.
+const CHECKPOINT_ACK_DEBOUNCE_MS: u64 = 150;
+/// Faster debounce delay (ms) while scrollback history is active.
+const CHECKPOINT_SCROLLBACK_DEBOUNCE_MS: u64 = 50;
+/// Maximum unpersisted state advance before flushing a checkpoint immediately.
+const CHECKPOINT_MAX_UNPERSISTED_STATES: u64 = 16;
 
 type NetworkType = Transport<UserStream, Complete>;
 
@@ -179,6 +191,19 @@ enum Step {
     ReturnFalse,
 }
 
+/// Why the client event loop ended. Anything other than `RemoteDisconnect`,
+/// `UserDisconnect`, `ConnectTimeout`, or `CryptoExhausted` is treated as an
+/// unexpected exit and automatically persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitReason {
+    Unknown,
+    RemoteDisconnect,
+    UserDisconnect,
+    ConnectTimeout,
+    CryptoExhausted,
+    Unexpected(&'static str),
+}
+
 /// The client.
 pub struct STMClient {
     ip: String,
@@ -223,6 +248,28 @@ pub struct STMClient {
     /// mosh-rs scrollback (PLAN.md 6.6): the host terminal is in its
     /// alternate screen because the server's program is in its own.
     host_alternate: bool,
+
+    /// Session persistence metadata, runtime checkpointing, and exit tracking.
+    session_id: String,
+    session_target: String,
+    session_command: Vec<String>,
+    session_created_at: u64,
+    term_init: bool,
+    predict_mode: Option<String>,
+    predict_overwrite: Option<String>,
+    resumed_session: Option<PersistedSession>,
+    session_lock: Option<SessionLock>,
+    has_checkpointed: bool,
+    checkpoint_disabled: bool,
+    outbound_dirty: bool,
+    persisted_ack_num: u64,
+    persisted_throwaway_num: u64,
+    checkpoint_tx_seq_limit: u64,
+    checkpoint_inst_id_limit: u64,
+    checkpoint_state_num_limit: u64,
+    checkpoint_due_at: Option<u64>,
+    user_requested_quit: bool,
+    exit_reason: ExitReason,
 }
 
 impl STMClient {
@@ -276,6 +323,26 @@ impl STMClient {
             notice_until: None,
             screen_given_away: false,
             host_alternate: false,
+            session_id: session::generate_session_id(),
+            session_target: s_ip.to_string(),
+            session_command: Vec::new(),
+            session_created_at: session::unix_now(),
+            term_init: std::env::var_os("MOSH_NO_TERM_INIT").is_none(),
+            predict_mode: predict_mode.map(str::to_string),
+            predict_overwrite: predict_overwrite.map(str::to_string),
+            resumed_session: None,
+            session_lock: None,
+            has_checkpointed: false,
+            checkpoint_disabled: false,
+            outbound_dirty: false,
+            persisted_ack_num: 0,
+            persisted_throwaway_num: 0,
+            checkpoint_tx_seq_limit: 0,
+            checkpoint_inst_id_limit: 0,
+            checkpoint_state_num_limit: 0,
+            checkpoint_due_at: None,
+            user_requested_quit: false,
+            exit_reason: ExitReason::Unknown,
         };
         if let Some(predict_mode) = predict_mode {
             let pref = match predict_mode {
@@ -298,6 +365,290 @@ impl STMClient {
                 .set_predict_overwrite(true);
         }
         c
+    }
+
+    /// Creates a client that will resume from a previously persisted session.
+    pub fn from_persisted(
+        saved: PersistedSession,
+        lock: Option<SessionLock>,
+        predict_mode: Option<&str>,
+        s_verbose: u32,
+        predict_overwrite: Option<&str>,
+    ) -> STMClient {
+        let sb_mode = match saved.scrollback_mode {
+            1 => Scrollback::Pending,
+            2 => Scrollback::On,
+            _ => Scrollback::Off,
+        };
+        let mut c = STMClient::new(
+            &saved.ip,
+            &saved.port,
+            &saved.key,
+            predict_mode,
+            s_verbose,
+            predict_overwrite,
+            sb_mode != Scrollback::Off,
+        );
+        c.scrollback = sb_mode;
+        c.next_line = saved.scrollback_next_line.max(1);
+        c.lost_shown = saved.scrollback_lost_shown;
+        c.session_id = saved.id.clone();
+        c.session_target = saved.target.clone();
+        c.session_command = saved.command.clone();
+        c.session_created_at = saved.created_at_unix;
+        c.term_init = saved.term_init;
+        c.session_lock = lock;
+        c.resumed_session = Some(saved);
+        c
+    }
+
+    /// Sets the launcher target (`[user@]host`) and remote command for session
+    /// persistence metadata.
+    pub fn set_session_metadata(&mut self, target: String, command: Vec<String>) {
+        self.session_target = target;
+        self.session_command = command;
+    }
+
+    /// Records that the client is exiting due to an unexpected runtime error
+    /// so `shutdown()` will persist the session.
+    pub fn mark_unexpected_exit(&mut self, reason: &'static str) {
+        if !self.user_requested_quit
+            && !matches!(
+                self.exit_reason,
+                ExitReason::RemoteDisconnect
+                    | ExitReason::UserDisconnect
+                    | ExitReason::ConnectTimeout
+                    | ExitReason::CryptoExhausted
+            )
+        {
+            self.exit_reason = ExitReason::Unexpected(reason);
+        }
+    }
+
+    /// Marks the session's cryptographic key as exhausted so it will not be
+    /// persisted for reuse.
+    pub fn mark_crypto_exhausted(&mut self) {
+        self.exit_reason = ExitReason::CryptoExhausted;
+    }
+
+    /// Persists a live session after `main()` panicked (terminal was already
+    /// restored by the panic hook).
+    pub fn persist_after_panic(&mut self) {
+        self.mark_unexpected_exit("panic");
+        if let Some((reason, res)) = self.persist_if_unexpected() {
+            match res {
+                Ok(_) => errp!(
+                    "\n[mosh: session {} saved ({reason}). Resume with `mosh {}` or `mosh --resume {}`.]\n",
+                    self.session_id,
+                    self.session_target,
+                    self.session_id,
+                ),
+                Err(e) => errp!("\n[mosh: failed to persist session: {e}]\n"),
+            }
+        }
+    }
+
+    fn scrollback_code(&self) -> u32 {
+        match self.scrollback {
+            Scrollback::Off => 0,
+            Scrollback::Pending => 1,
+            Scrollback::On => 2,
+        }
+    }
+
+    fn build_persisted_session(
+        &mut self,
+        reason: &str,
+        reserve_window: bool,
+    ) -> Option<PersistedSession> {
+        let scrollback_mode = self.scrollback_code();
+        let network = self.network.as_mut()?;
+        if network.get_remote_state_num() == 0
+            || network.get_remote_state_num() == u64::MAX
+            || network.shutdown_in_progress()
+        {
+            return None;
+        }
+
+        let mut persisted = PersistedSession {
+            version: FORMAT_VERSION,
+            id: self.session_id.clone(),
+            target: self.session_target.clone(),
+            command: self.session_command.clone(),
+            ip: self.ip.clone(),
+            port: self.port.clone(),
+            key: self.key.clone(),
+            created_at_unix: self.session_created_at,
+            saved_at_unix: session::unix_now(),
+            exit_reason: reason.to_string(),
+            predict_mode: self.predict_mode.clone(),
+            predict_overwrite: self.predict_overwrite.clone(),
+            term_init: self.term_init,
+            scrollback_mode,
+            scrollback_next_line: self.next_line,
+            scrollback_lost_shown: self.lost_shown,
+            scrollback_received_next_index: self.next_line,
+            scrollback_received_lost: self.lost_shown,
+            pending_scrollback: Vec::new(),
+            next_tx_seq: 0,
+            expected_receiver_seq: 0,
+            blocks_encrypted: 0,
+            next_instruction_id: 0,
+            ack_num: 0,
+            sent_states: Vec::new(),
+            current_sent_state: Vec::new(),
+            received_states: Vec::new(),
+            min_next_state_num: 0,
+        };
+        session::fill_transport_fields(
+            &mut persisted,
+            network,
+            self.received.as_ref(),
+            reserve_window,
+        );
+        Some(persisted)
+    }
+
+    /// Writes a SIGKILL-safe runtime checkpoint (with reserved nonce,
+    /// instruction ID, and client state number windows) and advances the
+    /// transport's wire ACK / throwaway watermarks.
+    fn write_runtime_checkpoint(&mut self, notify_ack: bool) {
+        if self.session_lock.is_none() {
+            match session::acquire_session_lock(&self.session_id) {
+                Ok(Some(lock)) => self.session_lock = Some(lock),
+                Ok(None) | Err(_) => {
+                    self.checkpoint_disabled = true;
+                    self.checkpoint_due_at = None;
+                    if let Some(network) = self.network.as_mut() {
+                        network.set_persisted_watermarks(u64::MAX, u64::MAX);
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(persisted) = self.build_persisted_session("crash/SIGKILL", true) else {
+            return;
+        };
+        match session::save_session(&persisted) {
+            Ok(_) => {
+                self.has_checkpointed = true;
+                self.outbound_dirty = false;
+                self.checkpoint_due_at = None;
+                self.persisted_ack_num = persisted.ack_num;
+                self.persisted_throwaway_num = persisted.sent_states.first().map_or(0, |s| s.num);
+                self.checkpoint_tx_seq_limit = persisted.next_tx_seq;
+                self.checkpoint_inst_id_limit = persisted.next_instruction_id;
+                self.checkpoint_state_num_limit = persisted.min_next_state_num;
+                if let Some(network) = self.network.as_mut() {
+                    network.set_persisted_watermarks(
+                        self.persisted_ack_num,
+                        self.persisted_throwaway_num,
+                    );
+                    if notify_ack {
+                        network.set_data_ack();
+                    }
+                }
+            }
+            Err(_) => {
+                // Never stall a live session if the disk is full or read-only.
+                self.checkpoint_disabled = true;
+                self.checkpoint_due_at = None;
+                if let Some(network) = self.network.as_mut() {
+                    network.set_persisted_watermarks(u64::MAX, u64::MAX);
+                }
+            }
+        }
+    }
+
+    /// Ensures a SIGKILL-safe runtime checkpoint is up to date before
+    /// `network.tick()` transmits packets.
+    fn maybe_write_runtime_checkpoint(&mut self) {
+        if self.checkpoint_disabled {
+            return;
+        }
+        let Some(network) = self.network.as_ref() else {
+            return;
+        };
+        let remote_num = network.get_remote_state_num();
+        if network.shutdown_in_progress() || remote_num == 0 || remote_num == u64::MAX {
+            self.checkpoint_due_at = None;
+            return;
+        }
+
+        let sent_acked = network.get_sent_state_acked();
+        let ack_lag = remote_num.saturating_sub(self.persisted_ack_num);
+        let throwaway_lag = sent_acked.saturating_sub(self.persisted_throwaway_num);
+        let now = timestamp();
+        let window_low = self.has_checkpointed
+            && (current_unique().saturating_add(CHECKPOINT_WINDOW_LOW_WATER)
+                >= self.checkpoint_tx_seq_limit
+                || network
+                    .next_instruction_id()
+                    .saturating_add(CHECKPOINT_WINDOW_LOW_WATER)
+                    >= self.checkpoint_inst_id_limit
+                || network
+                    .next_state_num()
+                    .saturating_add(CHECKPOINT_WINDOW_LOW_WATER)
+                    >= self.checkpoint_state_num_limit);
+
+        let need_now = !self.has_checkpointed
+            || self.outbound_dirty
+            || window_low
+            || ack_lag >= CHECKPOINT_MAX_UNPERSISTED_STATES
+            || throwaway_lag >= CHECKPOINT_MAX_UNPERSISTED_STATES
+            || self.checkpoint_due_at.is_some_and(|due| now >= due);
+
+        if need_now {
+            self.write_runtime_checkpoint(ack_lag > 0);
+        } else if ack_lag > 0 || throwaway_lag > 0 {
+            if self.checkpoint_due_at.is_none() {
+                let debounce = if self.scrollback == Scrollback::On {
+                    CHECKPOINT_SCROLLBACK_DEBOUNCE_MS
+                } else {
+                    CHECKPOINT_ACK_DEBOUNCE_MS
+                };
+                self.checkpoint_due_at = Some(now.saturating_add(debounce));
+            }
+        } else {
+            self.checkpoint_due_at = None;
+        }
+    }
+
+    /// Persists the session if the exit was unexpected and the session was
+    /// connected; deletes any saved session file on deliberate/remote disconnect.
+    fn persist_if_unexpected(&mut self) -> Option<(&'static str, std::io::Result<()>)> {
+        let reason = match self.exit_reason {
+            ExitReason::Unexpected(r) => r,
+            ExitReason::RemoteDisconnect
+            | ExitReason::UserDisconnect
+            | ExitReason::ConnectTimeout
+            | ExitReason::CryptoExhausted => {
+                // Drop OS lock before removing files (required on Windows).
+                self.session_lock = None;
+                session::delete_session(&self.session_id);
+                return None;
+            }
+            ExitReason::Unknown => {
+                self.session_lock = None;
+                return None;
+            }
+        };
+
+        // If a resumed session exited unexpectedly before `main_init()` took it,
+        // re-save the untouched snapshot so the session is not lost.
+        if let Some(mut saved) = self.resumed_session.take() {
+            saved.saved_at_unix = session::unix_now();
+            saved.exit_reason = reason.to_string();
+            let res = session::save_session(&saved).map(|_| ());
+            self.session_lock = None;
+            return Some((reason, res));
+        }
+
+        let persisted = self.build_persisted_session(reason, false)?;
+        let res = session::save_session(&persisted).map(|_| ());
+        // Release the active lock now that this client will send no more packets.
+        self.session_lock = None;
+        Some((reason, res))
     }
 
     fn resume(&mut self) {
@@ -463,6 +814,11 @@ impl STMClient {
                 std::process::exit(1);
             }
         };
+        if self.scrollback == Scrollback::On {
+            /* Resuming an already-negotiated scrollback session: stay on the
+            host's main screen from the start. */
+            self.display.set_host_history();
+        }
         TERMINAL.with(|t| *t.borrow_mut() = Some((guard, self.display.close())));
 
         /* Put terminal in application-cursor-key mode */
@@ -547,6 +903,10 @@ impl STMClient {
 
     /// Restore the screen and the terminal, and explain an unclean exit.
     pub fn shutdown(&mut self) {
+        /* Persist first on unexpected exit, before any terminal restore or
+        stdout write that could fail/exit if the controlling PTY is already gone. */
+        let persisted = self.persist_if_unexpected();
+
         /* Restore screen state */
         self.overlays
             .get_notification_engine()
@@ -575,7 +935,26 @@ impl STMClient {
         if let Some((guard, _)) = TERMINAL.with(|t| t.borrow_mut().take()) {
             if let Err(e) = tty::raw_mode_off(guard) {
                 perror("tcsetattr", &e);
-                std::process::exit(1);
+                if persisted.is_none() {
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if let Some((reason, res)) = persisted {
+            match res {
+                Ok(()) => {
+                    errp!(
+                        "\n[mosh: session {} saved ({reason}). Resume with `mosh {}` or `mosh --resume {}`.]\n",
+                        self.session_id,
+                        self.session_target,
+                        self.session_id,
+                    );
+                    return;
+                }
+                Err(e) => {
+                    errp!("\n[mosh: failed to persist session: {e}]\n");
+                }
             }
         }
 
@@ -640,6 +1019,53 @@ impl STMClient {
         self.local_framebuffer = Framebuffer::new(i32::from(ws_col), i32::from(ws_row));
         self.new_state = Framebuffer::new(1, 1);
 
+        if let Some(saved) = self.resumed_session.take() {
+            let (mut network, received) = session::restore_transport(&saved)?;
+            self.received = received;
+
+            /* Adopt the restored screen's bell count and clipboard so resuming
+            does not spuriously ring old bells or overwrite the local clipboard. */
+            let restored_fb = network.get_latest_remote_state().state.get_fb();
+            self.local_framebuffer
+                .set_bell_count(restored_fb.get_bell_count());
+            self.local_framebuffer
+                .set_clipboard(restored_fb.get_clipboard());
+
+            if self.scrollback == Scrollback::On {
+                swrite(&self.push_screen_to_history());
+            } else {
+                let init =
+                    self.display
+                        .new_frame(false, &self.local_framebuffer, &self.local_framebuffer);
+                swrite_frame(init.as_bytes());
+            }
+            self.repaint_requested = true;
+
+            network.set_send_delay(1);
+            /* Always inform server of current terminal dimensions; this also
+            produces a non-empty diff so the client aggressively reconnects. */
+            network
+                .get_current_state()
+                .push_back_resize(Resize::new(usize::from(ws_col), usize::from(ws_row)));
+            let saved_throwaway = saved.sent_states.first().map_or(0, |s| s.num);
+            network.set_persisted_watermarks(saved.ack_num, saved_throwaway);
+            self.persisted_ack_num = saved.ack_num;
+            self.persisted_throwaway_num = saved_throwaway;
+            self.outbound_dirty = true;
+            network.set_verbose(self.verbose);
+            Select::set_verbose(self.verbose);
+
+            let notifications = self.overlays.get_notification_engine();
+            notifications.server_heard(network.get_latest_remote_state().timestamp);
+            notifications.server_acked(network.get_sent_state_acked_timestamp());
+
+            self.network = Some(network);
+            /* Immediately write a fresh checkpoint with a new reserved nonce
+            window before sending any packet so even an immediate SIGKILL is safe. */
+            self.write_runtime_checkpoint(false);
+            return Ok(true);
+        }
+
         /* initialize screen */
         let init = self
             .display
@@ -657,6 +1083,9 @@ impl STMClient {
             NetworkType::new_client(&blank, &local_terminal, &self.key, &self.ip, &self.port)?;
 
         network.set_send_delay(1); /* minimal delay on outgoing keystrokes */
+        /* Gate wire ack_num/throwaway_num to the latest persisted checkpoint
+        so SIGKILL can never leave mosh-server ahead of the disk snapshot. */
+        network.set_persisted_watermarks(0, 0);
 
         /* mosh-rs scrollback (PLAN.md 6.1): ask for it, as the first event */
         if self.scrollback == Scrollback::Pending {
@@ -816,6 +1245,8 @@ impl STMClient {
             if self.quit_sequence_started {
                 if the_byte == b'.' {
                     /* Quit sequence is Ctrl-^ . */
+                    self.user_requested_quit = true;
+                    self.exit_reason = ExitReason::UserDisconnect;
                     if self.net().has_remote_addr() && (!self.net().shutdown_in_progress()) {
                         self.overlays
                             .get_notification_engine()
@@ -864,12 +1295,14 @@ impl STMClient {
                     self.net()
                         .get_current_state()
                         .push_back_userbyte(escape_key);
+                    self.outbound_dirty = true;
                 } else {
                     /* Escape key followed by anything other than . and ^ gets sent literally */
                     let escape_key = UserByte::new(self.escape_key as u8);
                     let state = self.net().get_current_state();
                     state.push_back_userbyte(escape_key);
                     state.push_back_userbyte(UserByte::new(the_byte));
+                    self.outbound_dirty = true;
                 }
 
                 self.quit_sequence_started = false;
@@ -911,6 +1344,7 @@ impl STMClient {
             self.net()
                 .get_current_state()
                 .push_back_userbyte(UserByte::new(the_byte));
+            self.outbound_dirty = true;
         }
 
         true
@@ -932,6 +1366,7 @@ impl STMClient {
 
         if !self.net().shutdown_in_progress() {
             self.net().get_current_state().push_back_resize(res);
+            self.outbound_dirty = true;
         }
 
         /* note remote emulator will probably reply with its own Resize to adjust our state */
@@ -1004,6 +1439,16 @@ impl STMClient {
             wait_time = wait_time.min(250);
         }
 
+        /* Wake up on time when a debounced runtime checkpoint is pending */
+        if let Some(due) = self.checkpoint_due_at {
+            let now = timestamp();
+            if now >= due {
+                wait_time = 0;
+            } else {
+                wait_time = wait_time.min(i32::try_from(due - now).unwrap_or(i32::MAX));
+            }
+        }
+
         /* poll for events */
         /* network->fd() can in theory change over time */
         self.sel.clear_fds();
@@ -1018,6 +1463,7 @@ impl STMClient {
         freeze_timestamp();
         if let Err(e) = active_fds {
             perror("select", &e);
+            self.mark_unexpected_exit("select error");
             return Ok(Step::Break);
         }
 
@@ -1036,19 +1482,16 @@ impl STMClient {
         }
 
         if self.sel.read(tty::stdin_fd()) && !self.process_user_input() {
-            /* input from the user needs to be fed to the network */
-            if !self.net().has_remote_addr() {
-                return Ok(Step::Break);
-            } else if !self.net().shutdown_in_progress() {
-                self.overlays
-                    .get_notification_engine()
-                    .set_notification_string("Exiting...", true, true);
-                self.net().start_shutdown();
+            /* User quit when !has_remote_addr, or unexpected stdin EOF / read error. */
+            if !self.user_requested_quit {
+                self.mark_unexpected_exit("stdin EOF");
             }
+            return Ok(Step::Break);
         }
 
         if self.sel.signal(SIGWINCH) && !self.process_resize() {
             /* resize */
+            self.mark_unexpected_exit("resize error");
             return Ok(Step::ReturnFalse);
         }
 
@@ -1057,20 +1500,22 @@ impl STMClient {
         }
 
         // Upstream's `||` stops at the first signal it consumes; so does this.
-        if self.sel.signal(SIGTERM)
-            || self.sel.signal(SIGINT)
-            || self.sel.signal(SIGHUP)
-            || self.sel.signal(SIGPIPE)
-        {
-            /* shutdown signal */
-            if !self.net().has_remote_addr() {
-                return Ok(Step::Break);
-            } else if !self.net().shutdown_in_progress() {
-                self.overlays
-                    .get_notification_engine()
-                    .set_notification_string("Signal received, shutting down...", true, true);
-                self.net().start_shutdown();
-            }
+        let sig_reason = if self.sel.signal(SIGTERM) {
+            Some("SIGTERM")
+        } else if self.sel.signal(SIGINT) {
+            Some("SIGINT")
+        } else if self.sel.signal(SIGHUP) {
+            Some("SIGHUP")
+        } else if self.sel.signal(SIGPIPE) {
+            Some("SIGPIPE")
+        } else {
+            None
+        };
+        if let Some(reason) = sig_reason {
+            /* Unexpected signal: leave mosh-server alive and persist session
+            state on exit (unless the user already requested disconnect). */
+            self.mark_unexpected_exit(reason);
+            return Ok(Step::Break);
         }
 
         /* quit if our shutdown has been acknowledged */
@@ -1087,6 +1532,7 @@ impl STMClient {
         /* quit if we received and acknowledged a shutdown request */
         if self.net().counterparty_shutdown_ack_sent() {
             self.clean_shutdown = true;
+            self.exit_reason = ExitReason::RemoteDisconnect;
             return Ok(Step::Break);
         }
 
@@ -1099,6 +1545,7 @@ impl STMClient {
         {
             if since_remote_state > 15000 {
                 if !self.net().shutdown_in_progress() {
+                    self.exit_reason = ExitReason::ConnectTimeout;
                     self.overlays
                         .get_notification_engine()
                         .set_notification_string("Timed out waiting for server...", true, true);
@@ -1121,6 +1568,8 @@ impl STMClient {
                 .get_notification_engine()
                 .set_notification_string("", false, true);
         }
+
+        self.maybe_write_runtime_checkpoint();
 
         self.net().tick()?;
 
